@@ -1,7 +1,8 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
-import { Plus, Pencil, Trash2, X, Loader2, Store, ExternalLink, ImageOff, Package, GripVertical, Copy, MessageSquare, Star, HelpCircle } from 'lucide-react';
+import { Plus, Pencil, Trash2, X, Loader2, Store, ExternalLink, ImageOff, Package, GripVertical, Copy, MessageSquare, Star, HelpCircle, CreditCard } from 'lucide-react';
 import api from '@/services/api';
 import ConfirmModal from '@/components/ui/ConfirmModal';
+import StripeAccountModal from './StripeAccount';
 
 // ---------------------------------------------------------------------------
 // StorePackagesModal  manage products / order-bumps linked to a store
@@ -1230,6 +1231,7 @@ export default function Stores() {
   const [pkgStore, setPkgStore] = useState(null);
   const [testimonialsStore, setTestimonialsStore] = useState(null);
   const [faqStore, setFaqStore] = useState(null);
+  const [stripeStore, setStripeStore] = useState(null);
 
   const fetchStores = useCallback(async () => {
     setLoading(true);
@@ -1450,6 +1452,12 @@ export default function Stores() {
                   className="w-full inline-flex items-center justify-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-blue-600/20 hover:bg-blue-600/30 text-blue-400 transition-colors"
                 >
                   <HelpCircle className="h-3.5 w-3.5" /> Gerenciar FAQ
+                </button>
+                <button
+                  onClick={() => setStripeStore(s)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 text-xs px-3 py-2 rounded-lg bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-400 transition-colors"
+                >
+                  <CreditCard className="h-3.5 w-3.5" /> Conta Stripe
                 </button>
                 <div className="flex gap-2">
                   <button
@@ -1804,6 +1812,10 @@ export default function Stores() {
 
       {faqStore && (
         <StoreFaqModal store={faqStore} onClose={() => { setFaqStore(null); fetchStores(); }} />
+      )}
+
+      {stripeStore && (
+        <StripeAccountModal store={stripeStore} onClose={() => setStripeStore(null)} />
       )}
 
       {toDelete && (
