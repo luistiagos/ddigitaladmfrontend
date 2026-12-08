@@ -17,9 +17,23 @@ function clienteDoErro(row) {
   return row?.account_email || row?.account_id || '';
 }
 
+// Filtro inicial vindo da URL: o detalhe do chamado leva a `/erros?account=<conta>&start_date=<dia
+// UTC>&end_date=<dia UTC>` (2026-12-07-problema-conhecido-e-historico-do-chamado, EARS-38). So
+// estes tres parametros; os outros filtros nascem vazios. Le `window.location`, nao o Router,
+// para a tela continuar montando sem ele.
+export function filtrosDaUrl(search = typeof window === 'undefined' ? '' : window.location.search) {
+  const p = new URLSearchParams(search || '');
+  const filtros = { ...EMPTY_FILTERS };
+  for (const chave of ['account', 'start_date', 'end_date']) {
+    const valor = (p.get(chave) || '').trim();
+    if (valor) filtros[chave] = valor;
+  }
+  return filtros;
+}
+
 export default function ErrorLog() {
-  const [filters, setFilters] = useState(EMPTY_FILTERS);
-  const [applied, setApplied] = useState(EMPTY_FILTERS);
+  const [filters, setFilters] = useState(filtrosDaUrl);
+  const [applied, setApplied] = useState(filtrosDaUrl);
   const [data, setData]       = useState({ items: [], total: 0 });
   const [loading, setLoading] = useState(false);
   const [error, setError]     = useState('');

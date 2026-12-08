@@ -12,14 +12,17 @@
 import { useState, useEffect, useCallback, useMemo } from 'react';
 import {
   LifeBuoy, Search, X, RefreshCw, Loader2, History, MessageCircle, Mail, AlertTriangle,
-  CheckCircle2, Clock, Undo2, Sparkles, UserCog, Bell, BellOff, Play,
+  CheckCircle2, Clock, Undo2, Sparkles, UserCog, Bell, BellOff, Play, Link2, Link2Off, ExternalLink,
 } from 'lucide-react';
 import api from '@/services/api';
 import AdminGrid from '@/components/ui/AdminGrid';
 import Badge, { statusVariant } from '@/components/ui/Badge';
 import ConfirmModal from '@/components/ui/ConfirmModal';
 import { ComboboxSelect } from '@/components/ui/ComboboxSelect';
-import { formatUtcDateTime, formatPhone } from '@/utils/format';
+import { formatUtcDateTime, formatPhone, parseUtcDate } from '@/utils/format';
+import {
+  ESTADO_VARIANT, TIPO_NOTA_LABEL, mensagemDoErro, linkDoErro,
+} from '@/components/whatsapp/supportIssue';
 import useAdminGrid from '@/utils/useAdminGrid';
 import AgentModal from '@/components/whatsapp/AgentModal';
 import HistoryModal from '@/components/whatsapp/HistoryModal';
@@ -128,6 +131,28 @@ export function estadoReembolso(ticket) {
     return { texto: 'Reembolso solicitado', variant: 'yellow' };
   }
   return null;
+}
+
+// Colunas da memória na fila (EARS-26). Sem os campos, ou com `memoria_erro`, a leitura falhou:
+// "falha ao ler", nunca "não triado" nem "nenhum" (EARS-30) -- afirmaria algo que ninguém leu.
+function memoriaIlegivel(row) {
+  return !!row?.memoria_erro || !Array.isArray(row?.problemas);
+}
+
+export function textoProblemasFila(row) {
+  if (memoriaIlegivel(row)) return 'falha ao ler';
+  if (!row.problemas.length) return 'nenhum';
+  return row.problemas.map((p) => `#${p.id} ${p.estado}`).join(', ');
+}
+
+export function textoPendenciaFila(row) {
+  if (memoriaIlegivel(row)) return 'falha ao ler';
+  return row.pendencia ? 'pendente' : 'sem pendência';
+}
+
+export function textoTriagemFila(row) {
+  if (memoriaIlegivel(row)) return 'falha ao ler';
+  return row.ultima_triagem ? formatUtcDateTime(row.ultima_triagem) : 'não triado';
 }
 
 function labelWhatsApp(ticket) {
@@ -389,6 +414,41 @@ export default function SupportTickets() {
       csvValue: (row) => estadoReembolso(row)?.texto || '',
     },
     {
+      // Sem `sortable`, como o custo: a fila do backend nao ordena pela memoria.
+      key: 'problemas',
+      label: 'Problemas',
+      className: 'px-4 py-3 text-xs whitespace-nowrap',
+      render: (row) => {
+        if (memoriaIlegivel(row) || !row.problemas.length) {
+          return <span className="text-gray-500">{textoProblemasFila(row)}</span>;
+        }
+        return (
+          <div className="flex flex-wrap gap-1">
+            {row.problemas.map((p) => (
+              <Badge key={p.id} variant={ESTADO_VARIANT[p.estado] || 'gray'}>#{p.id} {p.estado}</Badge>
+            ))}
+          </div>
+        );
+      },
+      csvValue: (row) => textoProblemasFila(row),
+    },
+    {
+      key: 'pendencia',
+      label: 'Pendência',
+      className: 'px-4 py-3 text-xs whitespace-nowrap',
+      render: (row) => (row.pendencia && !memoriaIlegivel(row)
+        ? <Badge variant="yellow">pendente</Badge>
+        : <span className="text-gray-500">{textoPendenciaFila(row)}</span>),
+      csvValue: (row) => textoPendenciaFila(row),
+    },
+    {
+      key: 'ultima_triagem',
+      label: 'Última triagem',
+      className: 'px-4 py-3 text-xs text-gray-400 whitespace-nowrap',
+      render: (row) => textoTriagemFila(row),
+      csvValue: (row) => textoTriagemFila(row),
+    },
+    {
       key: 'agente_atual',
       label: 'Agora com',
       sortable: true,
@@ -590,6 +650,24 @@ export function TicketDetail({ ticketId, onClose, onChanged }) {
   const [agents, setAgents] = useState(FALLBACK_AGENTS);
   const [verConversa, setVerConversa] = useState(false);
   const [trocarAgente, setTrocarAgente] = useState(false);
+  // Memoria do chamado (porta 4): uma TERCEIRA leitura, fora do Promise.all da ficha. Se ela
+  // falha, a ficha e os eventos continuam na tela e so as secoes novas dizem "falha ao ler".
+  const [memoria, setMemoria] = useState({ estado: 'carregando', dados: null });
+  const [erroMemoria, setErroMemoria] = useState('');
+  const [okMemoria, setOkMemoria] = useState('');
+  const [textoNota, setTextoNota] = useState('');
+  const [problemaParaLigar, setProblemaParaLigar] = useState('');
+
+  const carregarMemoria = useCallback(async () => {
+    try {
+      const res = await api.get(`/admin/wpp/tickets/${ticketId}/memoria`);
+      setMemoria({ estado: 'ok', dados: res.data || {} });
+    } catch {
+      setMemoria({ estado: 'erro', dados: null });
+    }
+  }, [ticketId]);
+
+  useEffect(() => { carregarMemoria(); }, [carregarMemoria]);
 
   useEffect(() => {
     api.get('/admin/wpp/agents')
@@ -717,6 +795,77 @@ export function TicketDetail({ ticketId, onClose, onChanged }) {
     }
   }
 
+  // Toda escrita da memoria passa aqui: em falha, a mensagem do contrato aparece e o texto
+  // digitado FICA (EARS-31) -- quem limpa o campo e so o chamador, depois do `true`.
+  async function gravarMemoria(chave, chamada, depois) {
+    setOcupado(chave);
+    setErroMemoria('');
+    setOkMemoria('');
+    try {
+      const res = await chamada();
+      depois?.(res?.data || {});
+      await Promise.all([carregarMemoria(), carregarEventos()]);
+      onChanged?.();
+      return true;
+    } catch (err) {
+      setErroMemoria(mensagemDoErro(err));
+      return false;
+    } finally {
+      setOcupado('');
+    }
+  }
+
+  async function gravarNota(tipo) {
+    if (!textoNota.trim() || ocupado) return;
+    const ok = await gravarMemoria(`nota_${tipo}`,
+      () => api.post(`/admin/wpp/tickets/${ticketId}/notes`, { tipo, texto: textoNota }));
+    if (ok) setTextoNota('');
+  }
+
+  function concluirPendencia() {
+    if (ocupado) return;
+    gravarMemoria('concluir', () => api.post(`/admin/wpp/tickets/${ticketId}/pendencia/concluir`));
+  }
+
+  async function ligarProblema() {
+    if (ocupado) return;
+    const id = problemaParaLigar.trim().replace(/^#/, '');
+    if (!/^\d+$/.test(id)) {
+      setErroMemoria('Digite o número do problema (ex.: 12).');
+      return;
+    }
+    const ok = await gravarMemoria('ligar',
+      () => api.post(`/admin/wpp/issues/${id}/tickets`, { ticket_id: Number(ticketId) }),
+      (r) => {
+        if (r.redirecionado_de) {
+          setOkMemoria(`O problema #${r.redirecionado_de} foi encerrado como duplicado: o chamado foi ligado ao #${r.issue_id}.`);
+        } else if (r.mudou === false) {
+          setOkMemoria(`O chamado já estava ligado ao problema #${r.issue_id ?? id}.`);
+        }
+      });
+    if (ok) setProblemaParaLigar('');
+  }
+
+  function desligarProblema(issueId) {
+    if (ocupado) return;
+    gravarMemoria(`desligar_${issueId}`,
+      () => api.delete(`/admin/wpp/issues/${issueId}/tickets/${ticketId}`));
+  }
+
+  // EARS-23: eventos e notas numa linha so, do mais novo ao mais antigo. Os eventos chegam do
+  // mais antigo ao mais novo (`support_ticket.eventos` ordena por id); a ordem aqui e a da data,
+  // e no empate o id maior (mais novo) primeiro.
+  const linhaDoTempo = useMemo(() => {
+    const notas = memoria.estado === 'ok' ? (memoria.dados?.notas || []) : [];
+    const itens = [
+      ...eventos.map((e) => ({ chave: `e${e.id}`, tipo: 'evento', em: e.criado_em, dado: e })),
+      ...notas.map((n) => ({ chave: `n${n.id}`, tipo: 'nota', em: n.criado_em, dado: n })),
+    ];
+    const instante = (item) => parseUtcDate(item.em)?.getTime() ?? 0;
+    return itens.sort((a, b) => (instante(b) - instante(a))
+      || (a.tipo === b.tipo ? (b.dado.id || 0) - (a.dado.id || 0) : 0));
+  }, [eventos, memoria]);
+
   const resumoIndisponivel = ticket ? textoResumo(ticket) : null;
   const motivo = ticket ? textoMotivoReembolso(ticket) : null;
   const reembolsoTicket = ticket ? estadoReembolso(ticket) : null;
@@ -837,18 +986,160 @@ export function TicketDetail({ ticketId, onClose, onChanged }) {
                 </Secao>
               )}
 
-              <Secao titulo="Histórico">
+              {erroMemoria && (
+                <div role="alert" className="flex items-start gap-2 rounded-lg border border-red-500/40 bg-red-500/10 px-3 py-2 text-sm text-red-200">
+                  <AlertTriangle className="h-4 w-4 mt-0.5 shrink-0" /> {erroMemoria}
+                </div>
+              )}
+              {okMemoria && (
+                <div className="flex items-start gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-sm text-emerald-200">
+                  <CheckCircle2 className="h-4 w-4 mt-0.5 shrink-0" /> {okMemoria}
+                </div>
+              )}
+
+              <Secao titulo="Pendência">
+                <EstadoDaMemoria memoria={memoria}>
+                  {(dados) => (dados.pendencia ? (
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-sm text-amber-200 whitespace-pre-wrap break-words">{dados.pendencia.texto}</p>
+                        <p className="text-[11px] text-gray-500">
+                          por {dados.pendencia.autor} em {formatUtcDateTime(dados.pendencia.criado_em)}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={concluirPendencia}
+                        disabled={!!ocupado}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 text-xs transition-colors disabled:opacity-60"
+                      >
+                        {ocupado === 'concluir' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+                        Concluir pendência
+                      </button>
+                    </div>
+                  ) : <p className="text-sm text-gray-500">sem pendência</p>)}
+                </EstadoDaMemoria>
+              </Secao>
+
+              <Secao titulo="Problemas">
+                <EstadoDaMemoria memoria={memoria}>
+                  {(dados) => (
+                    <>
+                      {(dados.problemas || []).length === 0
+                        ? <p className="text-sm text-gray-500">nenhum problema ligado</p>
+                        : (
+                          <ul className="space-y-2">
+                            {dados.problemas.map((p) => (
+                              <li key={p.id} className="rounded-lg border border-gray-700/60 px-3 py-2">
+                                <div className="flex flex-wrap items-center gap-2 text-sm">
+                                  <span className="text-gray-500">#{p.id}</span>
+                                  <span className="text-gray-200">{p.titulo}</span>
+                                  <Badge variant={ESTADO_VARIANT[p.estado] || 'gray'}>{p.estado}</Badge>
+                                  <span className="text-xs text-gray-400">prioridade {p.prioridade}</span>
+                                  <button
+                                    type="button"
+                                    aria-label={`Desligar o problema #${p.id}`}
+                                    onClick={() => desligarProblema(p.id)}
+                                    disabled={!!ocupado}
+                                    className="ml-auto inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 text-[11px] transition-colors disabled:opacity-60"
+                                  >
+                                    {ocupado === `desligar_${p.id}` ? <Loader2 className="h-3 w-3 animate-spin" /> : <Link2Off className="h-3 w-3" />}
+                                    Desligar
+                                  </button>
+                                </div>
+                                <p className="mt-1 text-xs text-gray-300 whitespace-pre-wrap break-words">
+                                  {p.orientacao?.texto
+                                    ? <>Orientação: {p.orientacao.texto} <span className="text-gray-500">(por {p.orientacao.autor} em {formatUtcDateTime(p.orientacao.criado_em)})</span></>
+                                    : <span className="text-gray-500">sem orientação</span>}
+                                </p>
+                                {(p.bugs || []).length > 0 && (
+                                  <p className="mt-0.5 text-[11px] text-gray-500 break-all">
+                                    {p.bugs.map((b) => `${b.projeto}:${b.bug_ref}`).join(' · ')}
+                                  </p>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      <div className="flex flex-wrap items-center gap-2 pt-2">
+                        <input
+                          type="text"
+                          aria-label="Número do problema"
+                          placeholder="nº do problema"
+                          value={problemaParaLigar}
+                          onChange={(e) => setProblemaParaLigar(e.target.value)}
+                          className="w-36 bg-gray-900 border border-gray-600 text-gray-300 text-xs rounded-lg px-2 py-1.5"
+                        />
+                        <button
+                          type="button"
+                          onClick={ligarProblema}
+                          disabled={!!ocupado || !problemaParaLigar.trim()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 text-xs transition-colors disabled:opacity-60"
+                        >
+                          {ocupado === 'ligar' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Link2 className="h-3.5 w-3.5" />}
+                          Ligar ao problema
+                        </button>
+                      </div>
+                    </>
+                  )}
+                </EstadoDaMemoria>
+              </Secao>
+
+              <Secao titulo="Linha do tempo">
                 <ul className="space-y-1.5">
-                  {eventos.map((e) => (
-                    <li key={e.id} className="text-xs text-gray-400 flex flex-wrap gap-x-2">
-                      <span className="text-gray-500">{formatUtcDateTime(e.criado_em)}</span>
-                      <span className="text-gray-200">{e.tipo}</span>
-                      {e.de || e.para ? <span>{e.de || '—'} → {e.para || '—'}</span> : null}
-                      <span className="text-gray-500">por {e.autor}</span>
-                    </li>
-                  ))}
+                  {linhaDoTempo.map((item) => (item.tipo === 'nota'
+                    ? <ItemNota key={item.chave} nota={item.dado} />
+                    : <ItemEvento key={item.chave} evento={item.dado} />))}
                   {eventos.length === 0 && <li className="text-xs text-gray-500">Sem eventos.</li>}
+                  {memoria.estado === 'ok' && (memoria.dados?.notas || []).length === 0 && (
+                    <li className="text-xs text-gray-500">nenhuma nota</li>
+                  )}
+                  {memoria.estado === 'erro' && (
+                    <li className="text-xs text-red-400">Notas: falha ao ler. Os eventos acima continuam valendo.</li>
+                  )}
                 </ul>
+                <div className="pt-2 space-y-2">
+                  <textarea
+                    aria-label="Nova nota"
+                    placeholder="Nota sobre o chamado (correção é uma nota nova: nota não se edita)"
+                    rows={2}
+                    value={textoNota}
+                    onChange={(e) => setTextoNota(e.target.value)}
+                    className={INP_CLS}
+                  />
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      onClick={() => gravarNota('nota')}
+                      disabled={!!ocupado || !textoNota.trim()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-violet-600 hover:bg-violet-500 text-white text-xs transition-colors disabled:opacity-60"
+                    >
+                      {ocupado === 'nota_nota' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      Gravar nota
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => gravarNota('pendencia')}
+                      disabled={!!ocupado || !textoNota.trim()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-gray-700 hover:bg-gray-600 text-gray-300 text-xs transition-colors disabled:opacity-60"
+                    >
+                      {ocupado === 'nota_pendencia' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      Gravar como pendência
+                    </button>
+                  </div>
+                </div>
+              </Secao>
+
+              <Secao titulo="Chamados anteriores">
+                <EstadoDaMemoria memoria={memoria}>
+                  {(dados) => <ChamadosAnteriores dados={dados} />}
+                </EstadoDaMemoria>
+              </Secao>
+
+              <Secao titulo="Telemetria da conta">
+                <EstadoDaMemoria memoria={memoria}>
+                  {(dados) => <TelemetriaDaConta telemetria={dados.telemetria} />}
+                </EstadoDaMemoria>
               </Secao>
             </>
           )}
@@ -963,6 +1254,132 @@ function BotaoStatus({ onClick, ocupado, icone: Icone, destaque, children }) {
       {ocupado ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Icone className="h-3.5 w-3.5" />}
       {children}
     </button>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Memoria do chamado (2026-12-07-problema-conhecido-e-historico-do-chamado)
+// ---------------------------------------------------------------------------
+
+/** Cada secao da memoria passa por aqui: carregando, falha (EARS-30: nunca a secao vazia que
+ * pareceria "nenhum problema") ou o conteudo. */
+function EstadoDaMemoria({ memoria, children }) {
+  if (memoria.estado === 'carregando') {
+    return <p className="text-sm text-gray-500 flex items-center gap-2"><Loader2 className="h-3.5 w-3.5 animate-spin" /> Carregando...</p>;
+  }
+  if (memoria.estado === 'erro') {
+    return <p className="text-sm text-red-400">Falha ao ler a memória do chamado.</p>;
+  }
+  return children(memoria.dados || {});
+}
+
+function ItemEvento({ evento: e }) {
+  return (
+    <li className="text-xs text-gray-400 flex flex-wrap gap-x-2">
+      <span className="text-gray-500">{formatUtcDateTime(e.criado_em)}</span>
+      <span className="text-gray-200">{e.tipo}</span>
+      {e.de || e.para ? <span>{e.de || '—'} → {e.para || '—'}</span> : null}
+      {e.motivo ? <span className="text-gray-300">{e.motivo}</span> : null}
+      <span className="text-gray-500">por {e.autor}</span>
+    </li>
+  );
+}
+
+function ItemNota({ nota: n }) {
+  const concluida = n.tipo === 'pendencia' && !n.texto;
+  return (
+    <li className="text-xs text-gray-400 rounded-md bg-gray-800/60 px-2 py-1.5">
+      <div className="flex flex-wrap gap-x-2">
+        <span className="text-gray-500">{formatUtcDateTime(n.criado_em)}</span>
+        <Badge variant={n.tipo === 'pendencia' ? 'yellow' : n.tipo === 'triagem' ? 'blue' : 'gray'}>
+          {TIPO_NOTA_LABEL[n.tipo] || n.tipo}
+        </Badge>
+        <span className="text-gray-500">por {n.autor}</span>
+      </div>
+      <p className="mt-0.5 text-sm text-gray-300 whitespace-pre-wrap break-words">
+        {concluida ? <span className="text-gray-500 italic">pendência concluída</span> : n.texto}
+      </p>
+      {n.ref ? <p className="text-[11px] text-gray-500 break-all">ref: {n.ref}</p> : null}
+    </li>
+  );
+}
+
+function ChamadosAnteriores({ dados }) {
+  const anteriores = dados.anteriores || [];
+  if (!anteriores.length) return <p className="text-sm text-gray-500">nenhum chamado anterior deste cliente</p>;
+  return (
+    <div className="space-y-2">
+      {anteriores.map((a) => (
+        <div key={a.id} className="rounded-lg border border-gray-700/60 px-3 py-2">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="text-gray-200">Chamado #{a.id}</span>
+            <Badge variant={STATUS_VARIANT[a.status] || 'gray'}>{STATUS_LABEL[a.status] || a.status}</Badge>
+            <span className="text-xs text-gray-500">aberto em {formatUtcDateTime(a.aberto_em)}</span>
+          </div>
+          <p className="mt-1 text-xs text-gray-400">
+            {(a.problemas || []).length
+              ? a.problemas.map((p) => `#${p.id} ${p.titulo} (${p.estado})`).join(' · ')
+              : 'nenhum problema ligado'}
+          </p>
+          <p className="text-xs text-gray-400">
+            {a.pendencia ? <>Pendência: <span className="text-amber-200">{a.pendencia.texto}</span></> : 'sem pendência'}
+          </p>
+          <ul className="mt-1 space-y-1">
+            {(a.notas || []).map((n) => <ItemNota key={n.id} nota={n} />)}
+            {(a.notas || []).length === 0 && <li className="text-xs text-gray-500">nenhuma nota</li>}
+          </ul>
+        </div>
+      ))}
+      {dados.anteriores_truncado && (
+        <p className="text-[11px] text-gray-500">Mostrando os 10 chamados anteriores mais recentes; há outros mais antigos.</p>
+      )}
+    </div>
+  );
+}
+
+/** EARS-38 a 41: os quatro estados da secao tem cada um a sua frase. */
+export function TelemetriaDaConta({ telemetria }) {
+  const status = telemetria?.status;
+  if (status === 'sem_conta' || status === 'nao_identificada') {
+    return (
+      <p className="text-sm text-gray-500">
+        telemetria indisponível para este cliente ({telemetria.motivo || (status === 'sem_conta' ? 'sem conta' : 'não identificada')})
+      </p>
+    );
+  }
+  if (status !== 'erros' && status !== 'sem_erros') {
+    return <p className="text-sm text-red-400">falha ao ler a telemetria</p>;
+  }
+  const itens = telemetria.itens || [];
+  return (
+    <div className="space-y-1.5">
+      <p className="text-xs text-gray-500">
+        conta {telemetria.conta}, desde {formatUtcDateTime(telemetria.desde)}
+      </p>
+      {itens.length === 0
+        ? <p className="text-sm text-gray-400">nenhum erro da conta neste período</p>
+        : (
+          <ul className="space-y-1">
+            {itens.map((e) => (
+              <li key={e.id} className="text-xs text-gray-400 flex flex-wrap gap-x-2">
+                <span className="text-gray-500">{formatUtcDateTime(e.time)}</span>
+                <span className="text-gray-300">{e.project || '—'}</span>
+                <span>{e.versao ? `versão ${e.versao}` : 'versão desconhecida'}</span>
+                <span className="text-gray-200 break-words">{e.mensagem}</span>
+                <a
+                  href={linkDoErro(telemetria.conta, e.time)}
+                  target="_blank"
+                  rel="noreferrer"
+                  aria-label={`Abrir o erro ${e.id} na tela de erros`}
+                  className="inline-flex items-center gap-1 text-violet-400 hover:underline"
+                >
+                  <ExternalLink className="h-3 w-3" /> ver erro
+                </a>
+              </li>
+            ))}
+          </ul>
+        )}
+    </div>
   );
 }
 

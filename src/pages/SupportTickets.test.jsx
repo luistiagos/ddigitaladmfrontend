@@ -15,7 +15,7 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 vi.mock('@/services/api', () => ({
-  default: { get: vi.fn(), post: vi.fn(), patch: vi.fn() },
+  default: { get: vi.fn(), post: vi.fn(), patch: vi.fn(), delete: vi.fn() },
 }));
 
 import api from '@/services/api';
@@ -57,8 +57,12 @@ function chamado(extra = {}) {
 }
 
 /** Respostas padrão das 4 chamadas que a tela faz ao abrir. */
-function montarApi({ items = [chamado()], detalhe = null, eventos = [], config = { enabled: false, daily_cap: 25 } } = {}) {
+function montarApi({ items = [chamado()], detalhe = null, eventos = [], config = { enabled: false, daily_cap: 25 }, memoria = null } = {}) {
   api.get.mockImplementation((url) => {
+    // `memoria`: o corpo da porta 4, ou um Error para a leitura que falha. Sem ela, `{}`.
+    if (/\/admin\/wpp\/tickets\/\d+\/memoria$/.test(url)) {
+      return memoria instanceof Error ? Promise.reject(memoria) : Promise.resolve({ data: memoria || {} });
+    }
     if (url.startsWith('/admin/items')) return Promise.resolve({ data: { items: [{ id: 7, title: 'Multijogos Xbox 360' }] } });
     if (url.startsWith('/admin/wpp/tickets/summary-config')) return Promise.resolve({ data: config });
     if (/\/admin\/wpp\/tickets\/\d+\/events/.test(url)) return Promise.resolve({ data: { items: eventos } });
@@ -68,6 +72,7 @@ function montarApi({ items = [chamado()], detalhe = null, eventos = [], config =
   });
   api.post.mockResolvedValue({ data: {} });
   api.patch.mockResolvedValue({ data: { success: true, auditoria: true } });
+  api.delete.mockResolvedValue({ data: { success: true, mudou: true } });
 }
 
 /** A ULTIMA consulta a fila -- a primeira e a do carregamento inicial, sem filtro. */
@@ -740,5 +745,335 @@ describe('retomada manual do agente no chamado (T2 de 2026-11-15-retomada-manual
     rejectReq({ response: { data: { error: 'Erro ao gerar resposta' } } });
     expect(await screen.findByText('Erro ao gerar resposta')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /retomar ia/i })).not.toBeDisabled();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// T6 de 2026-12-07-problema-conhecido-e-historico-do-chamado: memoria do chamado no detalhe
+// (linha do tempo, problemas, pendencia, anteriores, telemetria, acoes) e colunas da fila.
+// ---------------------------------------------------------------------------
+
+function memoriaCheia(extra = {}) {
+  return {
+    chamado: { id: 7, status: 'aberto', aberto_em: 'Mon, 07 Dec 2026 12:00:00 GMT', lid: '111@lid' },
+    pendencia: null,
+    notas: [],
+    problemas: [],
+    anteriores: [],
+    anteriores_truncado: false,
+    telemetria: { status: 'sem_erros', conta: '2703', desde: 'Mon, 30 Nov 2026 12:00:00 GMT', horas: 192, itens: [] },
+    ...extra,
+  };
+}
+
+function secao(titulo) {
+  return screen.getByRole('heading', { name: titulo }).closest('section');
+}
+
+describe('memória do chamado — detalhe', () => {
+  it('linha_do_tempo_junta_notas_e_eventos', async () => {
+    montarApi({
+      eventos: [
+        { id: 1, tipo: 'aberto', de: 'XBOX360_AGENT', para: 'HUMAN_PENDING', autor: 'sistema', criado_em: '2026-12-01 10:00:00' },
+        { id: 2, tipo: 'problema_ligado', de: null, para: '12', motivo: 'Tela preta no Xenia', autor: 'luis@x.com', criado_em: 'Tue, 01 Dec 2026 12:00:00 GMT' },
+      ],
+      memoria: memoriaCheia({
+        notas: [{ id: 30, ticket_id: 7, tipo: 'nota', texto: 'liguei para o cliente', ref: null, autor: 'ana@x.com', criado_em: 'Tue, 01 Dec 2026 11:00:00 GMT' }],
+      }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    await screen.findByText('liguei para o cliente');
+
+    const itens = within(secao('Linha do tempo')).getAllByRole('listitem').map((li) => li.textContent);
+    // Do mais novo ao mais antigo, misturando as duas fontes; cada uma com o autor.
+    expect(itens[0]).toMatch(/problema_ligado.*Tela preta no Xenia.*por luis@x\.com/);
+    expect(itens[1]).toMatch(/nota.*por ana@x\.com.*liguei para o cliente/);
+    expect(itens[2]).toMatch(/aberto.*por sistema/);
+    expect(itens).toHaveLength(3);
+  });
+
+  it('detalhe_mostra_problemas_e_pendencia', async () => {
+    montarApi({
+      memoria: memoriaCheia({
+        pendencia: { id: 31, texto: 'esperar o print do cliente', autor: 'ana@x.com', criado_em: 'Tue, 01 Dec 2026 11:00:00 GMT' },
+        problemas: [{
+          id: 12, titulo: 'Tela preta no Xenia', classe: 'bug', estado: 'aberto', prioridade: 'P1',
+          orientacao: { texto: 'pedir a versão do app', autor: 'luis@x.com', criado_em: 'Tue, 01 Dec 2026 09:00:00 GMT' },
+          bugs: [{ projeto: 'retrobatnew', bug_ref: 'docs/bugs/2026-12-01-tela-preta.md' }],
+        }],
+      }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    const problemas = secao('Problemas');
+    expect(await within(problemas).findByText('Tela preta no Xenia')).toBeInTheDocument();
+    expect(within(problemas).getByText('#12')).toBeInTheDocument();
+    expect(within(problemas).getByText('aberto')).toBeInTheDocument();
+    expect(within(problemas).getByText('prioridade P1')).toBeInTheDocument();
+    expect(within(problemas).getByText(/Orientação: pedir a versão do app/)).toBeInTheDocument();
+    expect(within(problemas).getByText('retrobatnew:docs/bugs/2026-12-01-tela-preta.md')).toBeInTheDocument();
+
+    const pendencia = secao('Pendência');
+    expect(within(pendencia).getByText('esperar o print do cliente')).toBeInTheDocument();
+    expect(within(pendencia).getByText(/por ana@x\.com/)).toBeInTheDocument();
+  });
+
+  it('detalhe_mostra_chamados_anteriores', async () => {
+    montarApi({
+      memoria: memoriaCheia({
+        anteriores: [{
+          id: 401, status: 'fechado', aberto_em: 'Sun, 01 Nov 2026 10:00:00 GMT', pendencia: null,
+          notas: [{ id: 5, ticket_id: 401, tipo: 'triagem', texto: 'Veredito: bug do Xenia', ref: 'retrobatnew:docs/triagem/registros/x.md', autor: 'skill:triagem-chamados', criado_em: 'Sun, 01 Nov 2026 12:00:00 GMT' }],
+          problemas: [{ id: 12, titulo: 'Tela preta', classe: 'bug', estado: 'aberto', prioridade: 'P2', orientacao: null, bugs: [] }],
+        }],
+        anteriores_truncado: true,
+      }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    const anteriores = secao('Chamados anteriores');
+    expect(await within(anteriores).findByText('Chamado #401')).toBeInTheDocument();
+    expect(within(anteriores).getByText('Veredito: bug do Xenia')).toBeInTheDocument();
+    expect(within(anteriores).getByText('#12 Tela preta (aberto)')).toBeInTheDocument();
+    expect(within(anteriores).getByText(/há outros mais antigos/)).toBeInTheDocument();
+  });
+
+  it('estados_vazios_dizem_o_que_falta', async () => {
+    montarApi({ memoria: memoriaCheia({ telemetria: { status: 'sem_conta', motivo: 'sem conta' } }) });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    expect(await within(secao('Pendência')).findByText('sem pendência')).toBeInTheDocument();
+    expect(within(secao('Problemas')).getByText('nenhum problema ligado')).toBeInTheDocument();
+    expect(within(secao('Linha do tempo')).getByText('nenhuma nota')).toBeInTheDocument();
+    expect(within(secao('Chamados anteriores')).getByText('nenhum chamado anterior deste cliente')).toBeInTheDocument();
+    expect(within(secao('Telemetria da conta')).getByText('telemetria indisponível para este cliente (sem conta)')).toBeInTheDocument();
+  });
+
+  it('conta não identificada diz o motivo', async () => {
+    montarApi({ memoria: memoriaCheia({ telemetria: { status: 'nao_identificada', motivo: 'não identificada' } }) });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    expect(await screen.findByText('telemetria indisponível para este cliente (não identificada)')).toBeInTheDocument();
+  });
+
+  it('detalhe_mostra_erros_da_conta', async () => {
+    montarApi({
+      memoria: memoriaCheia({
+        telemetria: {
+          status: 'erros', conta: '2703', desde: 'Mon, 30 Nov 2026 12:00:00 GMT', horas: 192,
+          itens: [
+            { id: 88124, time: '2026-12-06 15:00:00', project: 'retrobatnew', versao: '11/11/2026', mensagem: 'Falha no download do jogo' },
+            { id: 88123, time: '2026-12-05 14:00:00', project: 'retrobatnew', versao: null, mensagem: 'Xenia fechou' },
+          ],
+        },
+      }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    const tel = secao('Telemetria da conta');
+    expect(await within(tel).findByText('Falha no download do jogo')).toBeInTheDocument();
+    expect(within(tel).getByText('versão 11/11/2026')).toBeInTheDocument();
+    expect(within(tel).getByText('versão desconhecida')).toBeInTheDocument();
+    expect(within(tel).getAllByText('retrobatnew')).toHaveLength(2);
+    expect(within(tel).getByText(formatUtcDateTime('2026-12-06 15:00:00'))).toBeInTheDocument();
+    const link = within(tel).getByRole('link', { name: 'Abrir o erro 88124 na tela de erros' });
+    expect(link).toHaveAttribute('href', '/erros?account=2703&start_date=2026-12-06&end_date=2026-12-06');
+    expect(link).toHaveAttribute('target', '_blank');
+  });
+
+  it('o link de um erro das 01:30 UTC leva o dia UTC, não o dia de Brasília da tela', async () => {
+    const tzAntes = process.env.TZ;
+    process.env.TZ = 'America/Sao_Paulo';
+    try {
+      montarApi({
+        memoria: memoriaCheia({
+          telemetria: {
+            status: 'erros', conta: '2703', desde: 'Mon, 30 Nov 2026 12:00:00 GMT', horas: 192,
+            itens: [{ id: 9, time: '2026-12-05 01:30:00', project: 'retrobatnew', versao: null, mensagem: 'erro de madrugada' }],
+          },
+        }),
+      });
+      render(<SupportTickets />);
+      await abrirDetalhe();
+      const tel = secao('Telemetria da conta');
+      await within(tel).findByText('erro de madrugada');
+      // A tela mostra o dia de Brasilia (04/12, 22:30)...
+      expect(within(tel).getByText(/04\/12\/2026.*22:30/)).toBeInTheDocument();
+      // ...e o link leva o dia que o banco compara (05/12, UTC).
+      expect(within(tel).getByRole('link', { name: 'Abrir o erro 9 na tela de erros' }))
+        .toHaveAttribute('href', '/erros?account=2703&start_date=2026-12-05&end_date=2026-12-05');
+    } finally {
+      if (tzAntes === undefined) delete process.env.TZ; else process.env.TZ = tzAntes;
+    }
+  });
+
+  it('conta_sem_erros_diz_nenhum_erro', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    const tel = secao('Telemetria da conta');
+    expect(await within(tel).findByText('nenhum erro da conta neste período')).toBeInTheDocument();
+    expect(within(tel).getByText(/conta 2703/)).toBeInTheDocument();
+  });
+
+  it('telemetria que falhou diz isso e o resto da memória aparece', async () => {
+    montarApi({
+      memoria: memoriaCheia({
+        telemetria: { status: 'falhou' },
+        problemas: [{ id: 12, titulo: 'Tela preta no Xenia', classe: 'bug', estado: 'aberto', prioridade: 'P2', orientacao: null, bugs: [] }],
+      }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    expect(await within(secao('Telemetria da conta')).findByText('falha ao ler a telemetria')).toBeInTheDocument();
+    expect(within(secao('Problemas')).getByText('Tela preta no Xenia')).toBeInTheDocument();
+  });
+
+  it('/memoria com 500: a ficha e os eventos continuam na tela, e as seções dizem que falharam', async () => {
+    montarApi({
+      eventos: [{ id: 1, tipo: 'aberto', de: 'XBOX360_AGENT', para: 'HUMAN_PENDING', autor: 'sistema', criado_em: '2026-09-17 12:45:00' }],
+      memoria: Object.assign(new Error('500'), { response: { status: 500, data: { erro: 'Erro ao ler a memoria do chamado.' } } }),
+    });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    expect((await screen.findAllByText('Falha ao ler a memória do chamado.')).length).toBe(4);
+    expect(screen.getAllByText('o jogo nao abre no pc').length).toBeGreaterThan(0);
+    expect(screen.getByText('por sistema')).toBeInTheDocument();
+    expect(screen.queryByText('nenhum problema ligado')).not.toBeInTheDocument();
+    expect(screen.queryByText('sem pendência')).not.toBeInTheDocument();
+    expect(screen.queryByText('nenhuma nota')).not.toBeInTheDocument();
+    expect(screen.getByText(/Notas: falha ao ler/)).toBeInTheDocument();
+  });
+});
+
+describe('memória do chamado — ações', () => {
+  it('gravar nota manda tipo e texto, limpa o campo e relê a memória', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockResolvedValue({ data: { success: true, mudou: true, id: 40 } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    const campo = await screen.findByLabelText('Nova nota');
+    await userEvent.type(campo, 'cliente pediu retorno amanhã');
+    await userEvent.click(screen.getByRole('button', { name: 'Gravar nota' }));
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/tickets/7/notes', { tipo: 'nota', texto: 'cliente pediu retorno amanhã' }));
+    await waitFor(() => expect(campo).toHaveValue(''));
+    const leituras = api.get.mock.calls.map(([u]) => u).filter((u) => u.endsWith('/memoria'));
+    expect(leituras.length).toBe(2);
+  });
+
+  it('"Gravar como pendência" grava com o tipo pendencia', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockResolvedValue({ data: { success: true, mudou: true, id: 41 } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    await userEvent.type(await screen.findByLabelText('Nova nota'), 'esperar o print');
+    await userEvent.click(screen.getByRole('button', { name: 'Gravar como pendência' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/tickets/7/notes', { tipo: 'pendencia', texto: 'esperar o print' }));
+  });
+
+  it('falha_ao_gravar_mantem_o_texto', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockRejectedValue({ response: { status: 500, data: { erro: 'Erro ao gravar. Nada foi alterado.' } } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+
+    const campo = await screen.findByLabelText('Nova nota');
+    await userEvent.type(campo, 'texto que não pode sumir');
+    await userEvent.click(screen.getByRole('button', { name: 'Gravar nota' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent('Erro ao gravar. Nada foi alterado.');
+    expect(campo).toHaveValue('texto que não pode sumir');
+  });
+
+  it('recusa 400 mostra o campo e o motivo, e mantém o texto', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockRejectedValue({ response: { status: 400, data: { success: false, erro: 'invalido', campo: 'texto', motivo: 'acima de 4000 caracteres' } } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    const campo = await screen.findByLabelText('Nova nota');
+    await userEvent.type(campo, 'x');
+    await userEvent.click(screen.getByRole('button', { name: 'Gravar nota' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recusado: texto acima de 4000 caracteres.');
+    expect(campo).toHaveValue('x');
+  });
+
+  it('concluir a pendência chama a rota própria', async () => {
+    montarApi({ memoria: memoriaCheia({ pendencia: { id: 31, texto: 'esperar o print', autor: 'ana@x.com', criado_em: 'Tue, 01 Dec 2026 11:00:00 GMT' } }) });
+    api.post.mockResolvedValue({ data: { success: true, mudou: true, id: 42 } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    await userEvent.click(await screen.findByRole('button', { name: 'Concluir pendência' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/tickets/7/pendencia/concluir'));
+  });
+
+  it('ligar manda o chamado ao problema e avisa o redirecionamento do duplicado', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockResolvedValue({ data: { success: true, mudou: true, issue_id: 15, redirecionado_de: 12 } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    await userEvent.type(await screen.findByLabelText('Número do problema'), '#12');
+    await userEvent.click(screen.getByRole('button', { name: 'Ligar ao problema' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/issues/12/tickets', { ticket_id: 7 }));
+    expect(await screen.findByText(/ligado ao #15/)).toBeInTheDocument();
+  });
+
+  it('ligar a problema inexistente diz que não encontrou e mantém o número', async () => {
+    montarApi({ memoria: memoriaCheia() });
+    api.post.mockRejectedValue({ response: { status: 404, data: { success: false, erro: 'nao_encontrado' } } });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    const campo = await screen.findByLabelText('Número do problema');
+    await userEvent.type(campo, '999');
+    await userEvent.click(screen.getByRole('button', { name: 'Ligar ao problema' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent(/Não encontrado/);
+    expect(campo).toHaveValue('999');
+  });
+
+  it('desligar usa o DELETE do vínculo', async () => {
+    montarApi({ memoria: memoriaCheia({ problemas: [{ id: 12, titulo: 'Tela preta no Xenia', classe: 'bug', estado: 'aberto', prioridade: 'P2', orientacao: null, bugs: [] }] }) });
+    render(<SupportTickets />);
+    await abrirDetalhe();
+    await userEvent.click(await screen.findByRole('button', { name: 'Desligar o problema #12' }));
+    await waitFor(() => expect(api.delete).toHaveBeenCalledWith('/admin/wpp/issues/12/tickets/7'));
+  });
+});
+
+describe('memória do chamado — fila', () => {
+  it('fila_mostra_problema_pendencia_e_triagem', async () => {
+    montarApi({ items: [
+      chamado({ problemas: [{ id: 12, estado: 'aberto' }], pendencia: true, ultima_triagem: '2026-12-07 14:30:00', memoria_erro: false }),
+      chamado({ id: 8, lid: 'b@lid', msg_abertura: 'outra coisa', problemas: [], pendencia: false, ultima_triagem: null, memoria_erro: false }),
+      chamado({ id: 9, lid: 'c@lid', msg_abertura: 'terceira', memoria_erro: true }),
+    ] });
+    render(<SupportTickets />);
+    await screen.findByText('o jogo nao abre no pc');
+
+    expect(screen.getByRole('columnheader', { name: 'Problemas' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Pendência' })).toBeInTheDocument();
+    expect(screen.getByRole('columnheader', { name: 'Última triagem' })).toBeInTheDocument();
+
+    const linha7 = within(screen.getByRole('button', { name: '#7' }).closest('tr'));
+    expect(linha7.getByText('#12 aberto')).toBeInTheDocument();
+    expect(linha7.getByText('pendente')).toBeInTheDocument();
+    expect(linha7.getByText(formatUtcDateTime('2026-12-07 14:30:00'))).toBeInTheDocument();
+
+    const linha8 = within(screen.getByRole('button', { name: '#8' }).closest('tr'));
+    expect(linha8.getByText('nenhum')).toBeInTheDocument();
+    expect(linha8.getByText('sem pendência')).toBeInTheDocument();
+    expect(linha8.getByText('não triado')).toBeInTheDocument();
+
+    // A leitura que falhou nunca vira "não triado" nem "nenhum" (EARS-26/30).
+    const linha9 = within(screen.getByRole('button', { name: '#9' }).closest('tr'));
+    expect(linha9.getAllByText('falha ao ler')).toHaveLength(3);
+    expect(linha9.queryByText('não triado')).not.toBeInTheDocument();
+    expect(linha9.queryByText('nenhum')).not.toBeInTheDocument();
   });
 });

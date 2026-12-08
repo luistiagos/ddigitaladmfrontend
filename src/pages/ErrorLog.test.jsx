@@ -175,3 +175,34 @@ describe('ErrorLog — cliente do erro', () => {
     expect(within(modalSem).getByText('Cliente').nextSibling).toHaveTextContent(/^—$/);
   });
 });
+
+// 2026-12-07-problema-conhecido-e-historico-do-chamado (T6): o detalhe do chamado leva a
+// `/erros?account=...&start_date=...&end_date=...`, e a tela ja abre filtrada.
+describe('ErrorLog — filtro inicial pela URL', () => {
+  afterEach(() => {
+    window.history.replaceState({}, '', '/');
+  });
+
+  it('a URL com account e o dia filtra na primeira carga', async () => {
+    window.history.replaceState({}, '', '/erros?account=2703&start_date=2026-11-11&end_date=2026-11-11&file=x.cs');
+    render(<ErrorLog />);
+    await screen.findByText('erro com email');
+
+    const chamadas = chamadasDaListagem();
+    const primeira = new URLSearchParams(chamadas[0].split('?')[1]);
+    expect(primeira.get('account')).toBe('2703');
+    expect(primeira.get('start_date')).toBe('2026-11-11');
+    expect(primeira.get('end_date')).toBe('2026-11-11');
+    // So os tres parametros do link: o resto continua vazio.
+    expect(primeira.has('file')).toBe(false);
+    expect(screen.getByLabelText('Cliente')).toHaveValue('2703');
+  });
+
+  it('sem parametros na URL a primeira carga continua sem filtro', async () => {
+    render(<ErrorLog />);
+    await screen.findByText('erro com email');
+    const primeira = new URLSearchParams(chamadasDaListagem()[0].split('?')[1]);
+    expect(primeira.has('account')).toBe(false);
+    expect(primeira.has('start_date')).toBe(false);
+  });
+});
