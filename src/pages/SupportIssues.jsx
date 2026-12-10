@@ -7,6 +7,10 @@
  * estados, motivos, projetos) vêm de `/admin/wpp/issues/vocabulario`: a tela não guarda cópia.
  *
  * Spec: docs/modules/chatbot-whatsapp/changes/2026-12-07-problema-conhecido-e-historico-do-chamado/
+ *
+ * Origem (produto ou agente, change 2026-12-10-origem-do-problema-conhecido): a coluna da lista,
+ * o seletor do criar e a troca no detalhe. As opções vêm de `vocab.origens` ({tipo: [nomes]});
+ * sem ele (backend antigo), o seletor some e a coluna mostra "—". A origem não entra na ordem.
  */
 import { useState, useEffect, useCallback } from 'react';
 import {
@@ -23,6 +27,45 @@ const BTN_PRIMARIO = 'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg
 
 const STATUS_CHAMADO = { aberto: 'Aberto', em_atendimento: 'Em atendimento', fechado: 'Fechado' };
 
+const SEPARADOR_ORIGEM = '|';
+
+/** O valor do seletor de origem (`<tipo>|<nome>`) de volta no par do contrato. */
+function parDaOrigem(valor) {
+  const i = valor.indexOf(SEPARADOR_ORIGEM);
+  return i < 0 ? null : { origem_tipo: valor.slice(0, i), origem: valor.slice(i + 1) };
+}
+
+function temOrigens(vocab) {
+  return !!vocab?.origens && Object.keys(vocab.origens).length > 0;
+}
+
+/** A origem como a lista e o detalhe a mostram: tipo e nome, ou "—". */
+function Origem({ tipo, nome }) {
+  if (!tipo || !nome) return <span className="text-gray-500">—</span>;
+  return (
+    <span className="inline-flex items-center gap-1.5">
+      <Badge variant={tipo === 'agente' ? 'blue' : 'gray'}>{tipo}</Badge>
+      <span>{nome}</span>
+    </span>
+  );
+}
+
+/** Um seletor só, com um grupo por tipo, na ordem do vocabulário. */
+function SeletorDeOrigem({ vocab, value, onChange, ariaLabel, vazio, className }) {
+  return (
+    <select aria-label={ariaLabel} value={value} onChange={(e) => onChange(e.target.value)} className={className}>
+      <option value="">{vazio}</option>
+      {Object.entries(vocab.origens || {}).map(([tipo, nomes]) => (
+        <optgroup key={tipo} label={tipo}>
+          {(nomes || []).map((n) => (
+            <option key={`${tipo}${SEPARADOR_ORIGEM}${n}`} value={`${tipo}${SEPARADOR_ORIGEM}${n}`}>{n}</option>
+          ))}
+        </optgroup>
+      ))}
+    </select>
+  );
+}
+
 function numeroOuTexto(valor) {
   const t = String(valor ?? '').trim().replace(/^#/, '');
   return /^\d+$/.test(t) ? Number(t) : t;
@@ -33,7 +76,7 @@ export default function SupportIssues() {
   const [filtro, setFiltro] = useState('aberto');
   const [lista, setLista] = useState({ estado: 'carregando', items: [], truncado: false });
   const [detalheId, setDetalheId] = useState(null);
-  const [novo, setNovo] = useState({ titulo: '', classe: '' });
+  const [novo, setNovo] = useState({ titulo: '', classe: '', origem: '' });
   const [erroNovo, setErroNovo] = useState('');
   const [criando, setCriando] = useState(false);
 
@@ -62,8 +105,11 @@ export default function SupportIssues() {
     setCriando(true);
     setErroNovo('');
     try {
-      const res = await api.post('/admin/wpp/issues', { titulo: novo.titulo, classe: novo.classe });
-      setNovo({ titulo: '', classe: '' });
+      // Sem origem escolhida, o corpo não a leva: o problema nasce sem origem (EARS-2).
+      const res = await api.post('/admin/wpp/issues', {
+        titulo: novo.titulo, classe: novo.classe, ...(parDaOrigem(novo.origem) || {}),
+      });
+      setNovo({ titulo: '', classe: '', origem: '' });
       await carregar();
       if (res.data?.id) setDetalheId(res.data.id);
     } catch (err) {
@@ -134,6 +180,19 @@ export default function SupportIssues() {
               {(vocab.dados?.classes || []).map((c) => <option key={c} value={c}>{c}</option>)}
             </select>
           </label>
+          {temOrigens(vocab.dados) && (
+            <label className="flex flex-col gap-1">
+              <span className="text-xs text-gray-500">Origem</span>
+              <SeletorDeOrigem
+                vocab={vocab.dados}
+                ariaLabel="Origem do problema novo"
+                vazio="sem origem"
+                value={novo.origem}
+                onChange={(v) => setNovo((n) => ({ ...n, origem: v }))}
+                className={`${INP_CLS} w-56`}
+              />
+            </label>
+          )}
           <button type="submit" disabled={criando || !novo.titulo.trim() || !novo.classe} className={BTN_PRIMARIO}>
             {criando ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
             Criar problema
@@ -182,6 +241,7 @@ function ListaDeProblemas({ lista, onAbrir }) {
           <tr>
             <th className={th}>Nº</th>
             <th className={th}>Título</th>
+            <th className={th}>Origem</th>
             <th className={th}>Classe</th>
             <th className={th}>Estado</th>
             <th className={th}>Prioridade</th>
@@ -206,6 +266,7 @@ function ListaDeProblemas({ lista, onAbrir }) {
                 </button>
               </td>
               <td className="px-3 py-2 text-sm text-gray-200 max-w-[360px] truncate" title={p.titulo}>{p.titulo}</td>
+              <td className={td}><Origem tipo={p.origem_tipo} nome={p.origem} /></td>
               <td className={td}>{p.classe}</td>
               <td className={td}><Badge variant={ESTADO_VARIANT[p.estado] || 'gray'}>{p.estado}</Badge></td>
               <td className={td}>{p.prioridade}</td>
@@ -237,6 +298,7 @@ export function IssueDetail({ issueId, vocab, onClose, onChanged }) {
   const [orientacao, setOrientacao] = useState('');
   const [bug, setBug] = useState({ projeto: '', bug: '' });
   const [chamadoParaLigar, setChamadoParaLigar] = useState('');
+  const [origem, setOrigem] = useState('');
 
   const carregar = useCallback(async () => {
     try {
@@ -314,6 +376,15 @@ export function IssueDetail({ issueId, vocab, onClose, onChanged }) {
       });
   }
 
+  function trocarOrigem(e) {
+    e.preventDefault();
+    const par = parDaOrigem(origem);
+    if (!par) return;
+    gravar('origem', () => api.post(`/admin/wpp/issues/${issueId}/origem`, par),
+      () => setOrigem(''),
+      (r) => { if (r.mudou === false) setOk('O problema já tinha esta origem.'); });
+  }
+
   function desligarChamado(ticketId) {
     gravar(`desligar_${ticketId}`, () => api.delete(`/admin/wpp/issues/${issueId}/tickets/${ticketId}`));
   }
@@ -367,6 +438,26 @@ export function IssueDetail({ issueId, vocab, onClose, onChanged }) {
               <p className="text-xs text-gray-400">
                 {c.chamados ?? 0} chamado(s), {c.nao_fechados ?? 0} não fechado(s), {c.clientes ?? 0} cliente(s), {c.chamados_com_reembolso ?? 0} com reembolso
               </p>
+
+              <Secao titulo="Origem">
+                <p className="text-sm text-gray-200"><Origem tipo={p.origem_tipo} nome={p.origem} /></p>
+                {temOrigens(vocab) && (
+                  <form onSubmit={trocarOrigem} className="flex flex-wrap items-center gap-2 pt-2">
+                    <SeletorDeOrigem
+                      vocab={vocab}
+                      ariaLabel="Nova origem"
+                      vazio="escolha"
+                      value={origem}
+                      onChange={setOrigem}
+                      className="bg-gray-900 border border-gray-600 text-gray-300 text-xs rounded-lg px-2 py-1.5"
+                    />
+                    <button type="submit" disabled={!!ocupado || !origem} className={BTN_CLS}>
+                      {ocupado === 'origem' ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : null}
+                      Trocar origem
+                    </button>
+                  </form>
+                )}
+              </Secao>
 
               <Secao titulo="Chamados ligados">
                 {(p.chamados || []).length === 0
@@ -542,7 +633,7 @@ export function IssueDetail({ issueId, vocab, onClose, onChanged }) {
                         <li key={h.id} className="text-xs text-gray-400 flex flex-wrap gap-x-2">
                           <span className="text-gray-500">{formatUtcDateTime(h.criado_em)}</span>
                           <span className="text-gray-200">{h.tipo}</span>
-                          {h.tipo === 'orientacao'
+                          {h.tipo === 'orientacao' || h.tipo === 'origem'
                             ? <span className="text-gray-300 whitespace-pre-wrap break-words">{h.texto}</span>
                             : <span>{h.de || '—'} → {h.para || '—'}</span>}
                           {h.versao ? <span>versão {h.versao}</span> : null}

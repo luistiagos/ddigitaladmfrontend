@@ -26,6 +26,9 @@ const VOCAB = {
   motivos: ['resolvido', 'duplicado', 'descartado'],
   tipos_nota: ['triagem', 'nota', 'pendencia'],
   projetos: ['retrobatnew', 'ProjetoNovoDoVocabulario'],
+  // Um nome que a tela nao conhece: se aparece no seletor, a lista de origens veio da rota.
+  origens: { produto: ['retrobatnew', 'xbox-360-companion'], agente: ['XBOX360_AGENT', 'AgenteNovoDoVocabulario'] },
+  projeto_para_produto: { retrobatnew: 'retrobatnew' },
 };
 
 function problema(extra = {}) {
@@ -37,7 +40,7 @@ function problema(extra = {}) {
 
 // A ordem em que o backend manda (P1, P2, P3) -- nao a ordem dos ids.
 const LISTA = [
-  problema({ id: 3, titulo: 'Reembolso por tela preta', prioridade: 'P1', chamados: 3, nao_fechados: 2, clientes: 3, chamados_com_reembolso: 1, bugs: 2, ultima_abertura: 'Mon, 07 Dec 2026 12:00:00 GMT' }),
+  problema({ id: 3, titulo: 'Reembolso por tela preta', origem_tipo: 'agente', origem: 'XBOX360_AGENT', prioridade: 'P1', chamados: 3, nao_fechados: 2, clientes: 3, chamados_com_reembolso: 1, bugs: 2, ultima_abertura: 'Mon, 07 Dec 2026 12:00:00 GMT' }),
   problema({ id: 1, titulo: 'Download lento', prioridade: 'P2', chamados: 1, nao_fechados: 1, clientes: 1, bugs: 1, ultima_abertura: 'Fri, 04 Dec 2026 09:00:00 GMT' }),
   problema({ id: 5, titulo: 'Sem chamado ainda', prioridade: 'P3' }),
 ];
@@ -114,10 +117,10 @@ describe('lista', () => {
 
     const p1 = within(linhas[0]).getAllByRole('cell').map((td) => td.textContent);
     expect(p1).toEqual([
-      '#3', 'Reembolso por tela preta', 'bug', 'aberto', 'P1', '2/3', '3', '1', '2',
+      '#3', 'Reembolso por tela preta', 'agenteXBOX360_AGENT', 'bug', 'aberto', 'P1', '2/3', '3', '1', '2',
       formatUtcDateTime('Mon, 07 Dec 2026 12:00:00 GMT'),
     ]);
-    expect(within(linhas[2]).getAllByRole('cell')[9].textContent).toBe('—');
+    expect(within(linhas[2]).getAllByRole('cell')[10].textContent).toBe('—');
     expect(screen.queryByText(/lista incompleta/)).not.toBeInTheDocument();
   });
 
@@ -151,6 +154,79 @@ describe('lista', () => {
 
     await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/issues', { titulo: 'Tela preta no Xenia', classe: 'bug' }));
     expect(await screen.findByText('Chamado #520')).toBeInTheDocument();
+  });
+});
+
+describe('origem', () => {
+  it('mostra a coluna Origem com tipo e nome', async () => {
+    montarApi();
+    render(<SupportIssues />);
+    await screen.findByText('Reembolso por tela preta');
+
+    const cabecalho = screen.getAllByRole('columnheader').map((th) => th.textContent);
+    expect(cabecalho.slice(0, 4)).toEqual(['Nº', 'Título', 'Origem', 'Classe']);
+    const celula = within(screen.getAllByRole('row')[1]).getAllByRole('cell')[2];
+    expect(within(celula).getByText('agente')).toBeInTheDocument();
+    expect(within(celula).getByText('XBOX360_AGENT')).toBeInTheDocument();
+  });
+
+  it('problema sem origem mostra —', async () => {
+    montarApi();
+    render(<SupportIssues />);
+    await screen.findByText('Reembolso por tela preta');
+    const linhas = screen.getAllByRole('row').slice(1);
+    expect(within(linhas[1]).getAllByRole('cell')[2].textContent).toBe('—');
+    expect(within(linhas[2]).getAllByRole('cell')[2].textContent).toBe('—');
+  });
+
+  it('criar com origem manda o par do vocabulário', async () => {
+    montarApi();
+    api.post.mockResolvedValue({ data: { success: true, id: 3 } });
+    render(<SupportIssues />);
+    await screen.findByText('Reembolso por tela preta');
+
+    const seletor = await screen.findByLabelText('Origem do problema novo');
+    expect(within(seletor).getByRole('option', { name: 'AgenteNovoDoVocabulario' })).toBeInTheDocument();
+    await userEvent.type(screen.getByLabelText('Título do problema novo'), 'Companion trava');
+    await userEvent.selectOptions(screen.getByLabelText('Classe'), 'bug');
+    await userEvent.selectOptions(seletor, 'produto|xbox-360-companion');
+    await userEvent.click(screen.getByRole('button', { name: 'Criar problema' }));
+
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/issues',
+      { titulo: 'Companion trava', classe: 'bug', origem_tipo: 'produto', origem: 'xbox-360-companion' }));
+  });
+
+  it('backend sem origens no vocabulário: sem seletor, coluna com —', async () => {
+    const { origens, ...semOrigens } = VOCAB;
+    montarApi({ vocab: semOrigens, lista: [problema({ id: 5, titulo: 'Sem origem' })] });
+    render(<SupportIssues />);
+    await screen.findByText('Sem origem');
+    expect(origens).toBeTruthy();
+    expect(screen.queryByLabelText('Origem do problema novo')).not.toBeInTheDocument();
+    expect(within(screen.getAllByRole('row')[1]).getAllByRole('cell')[2].textContent).toBe('—');
+  });
+
+  it('trocar a origem no detalhe manda POST .../origem e mantém o campo em falha', async () => {
+    montarApi({
+      det: detalhe({
+        origem_tipo: 'agente', origem: 'XBOX360_AGENT',
+        historico: [{ id: 9, tipo: 'origem', de: null, para: null, versao: null, motivo: null, sobrevivente_id: null, texto: '— -> agente:XBOX360_AGENT', autor: 'skill:triagem-chamados', criado_em: 'Tue, 08 Dec 2026 09:00:00 GMT' }],
+      }),
+    });
+    api.post.mockRejectedValue({ response: { status: 400, data: { success: false, erro: 'invalido', campo: 'origem', motivo: 'fora da lista de produto' } } });
+    render(<SupportIssues />);
+    await abrirDetalhe();
+
+    expect(within(secao('Origem')).getByText('XBOX360_AGENT', { selector: 'span' })).toBeInTheDocument();
+    expect(within(secao('Histórico')).getAllByRole('listitem')[0].textContent)
+      .toMatch(/origem.*— -> agente:XBOX360_AGENT.*por skill:triagem-chamados/);
+
+    await userEvent.selectOptions(screen.getByLabelText('Nova origem'), 'produto|retrobatnew');
+    await userEvent.click(screen.getByRole('button', { name: 'Trocar origem' }));
+    await waitFor(() => expect(api.post).toHaveBeenCalledWith('/admin/wpp/issues/3/origem',
+      { origem_tipo: 'produto', origem: 'retrobatnew' }));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Recusado: origem fora da lista de produto.');
+    expect(screen.getByLabelText('Nova origem')).toHaveValue('produto|retrobatnew');
   });
 });
 
